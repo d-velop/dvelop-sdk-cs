@@ -39,7 +39,9 @@ namespace Dvelop.Sdk.IdentityProvider.Client
 
         //TODO: evaluate https://docs.microsoft.com/de-de/dotnet/architecture/microservices/implement-resilient-applications/use-httpclientfactory-to-implement-resilient-http-requests
         private readonly HttpClient _httpClient;
-        private readonly IdentityProviderSessionStore _sessionStore = new IdentityProviderSessionStore();
+        private readonly IdentityProviderSessionStore _sessionStore;
+        private readonly TimeProvider _clock;
+        private readonly AsyncNamedLock _validationLock = new AsyncNamedLock();
 
         private readonly Func<TenantInformation> _tenantInformationCallback;
         private readonly bool _allowExternalValidation;
@@ -55,6 +57,8 @@ namespace Dvelop.Sdk.IdentityProvider.Client
         public IdentityProviderClient(HttpClient httpClient, Func<TenantInformation> tenantInformationCallback,
             bool allowExternalValidation = false)
         {
+            _clock = TimeProvider.System;
+            _sessionStore = new IdentityProviderSessionStore();
             _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
             _tenantInformationCallback = tenantInformationCallback ?? throw new ArgumentNullException(nameof(tenantInformationCallback));
             _allowExternalValidation = allowExternalValidation;
@@ -62,6 +66,8 @@ namespace Dvelop.Sdk.IdentityProvider.Client
         
         public IdentityProviderClient(IdentityProviderClientOptions options)
         {
+            _clock = options.TimeProvider ?? TimeProvider.System;
+            _sessionStore = new IdentityProviderSessionStore(_clock, 20);
             _tenantInformationCallback = options.TenantInformationCallback;
             _allowExternalValidation = options.AllowExternalValidation;
             _httpClient = options.HttpClient ?? new HttpClient();
@@ -91,20 +97,62 @@ namespace Dvelop.Sdk.IdentityProvider.Client
                 systemBaseUri = ti.SystemBaseUri;
             }
 
-            var result = _sessionStore.GetPrincipal(authSessionId + "-" + tenantId, out var doRefresh);
-            if (doRefresh)
+            var cacheKey = authSessionId + "-" + tenantId;
+            var result = _sessionStore.GetPrincipal(cacheKey, out var doRefresh);
+            if (result != null)
             {
-                _logCallback?.Invoke(IdentityProviderClientLogLevel.Debug, "Session is about to expire, refreshing...");
-                _ = CreatePrincipalAsync(authSessionId, tenantId, systemBaseUri).ConfigureAwait(false);
+                _logCallback?.Invoke(IdentityProviderClientLogLevel.Debug, "Principal for authSessionId found in cache");
+                if (doRefresh)
+                {
+                    StartBackgroundRefresh(cacheKey, authSessionId, tenantId, systemBaseUri);
+                }
+                return result;
             }
-            if (result == null)
+
+            // Cache miss: only one concurrent request per session validates against the IdP,
+            // all others wait here and are served from the cache afterwards.
+            using (await _validationLock.LockAsync(cacheKey).ConfigureAwait(false))
             {
+                result = _sessionStore.GetPrincipal(cacheKey);
+                if (result != null)
+                {
+                    _logCallback?.Invoke(IdentityProviderClientLogLevel.Debug, "Principal for authSessionId found in cache after waiting for concurrent validation");
+                    return result;
+                }
                 _logCallback?.Invoke(IdentityProviderClientLogLevel.Debug, "Principal for authSessionId not found in cache");
                 return await CreatePrincipalAsync(authSessionId, tenantId, systemBaseUri).ConfigureAwait(false);
             }
-            _logCallback?.Invoke(IdentityProviderClientLogLevel.Debug, "Principal for authSessionId found in cache");
-            return result;
+        }
 
+        private void StartBackgroundRefresh(string cacheKey, string authSessionId, string tenantId, string systemBaseUri)
+        {
+            // Non-blocking: if a refresh (or validation) for this session is already running, do nothing.
+            var refreshLock = _validationLock.TryLock(cacheKey);
+            if (refreshLock == null) return;
+
+            _logCallback?.Invoke(IdentityProviderClientLogLevel.Debug, "Session is about to expire, refreshing...");
+            _ = RefreshAsync(refreshLock, authSessionId, tenantId, systemBaseUri);
+        }
+
+        private async Task RefreshAsync(IDisposable refreshLock, string authSessionId, string tenantId, string systemBaseUri)
+        {
+            try
+            {
+                // Never run the refresh synchronously on the thread of the request that triggered it.
+                await Task.Yield();
+                var principal = await CreatePrincipalAsync(authSessionId, tenantId, systemBaseUri).ConfigureAwait(false);
+                _logCallback?.Invoke(IdentityProviderClientLogLevel.Debug, principal != null
+                    ? "Session refreshed"
+                    : "Session refresh did not return a principal");
+            }
+            catch (Exception e)
+            {
+                _logCallback?.Invoke(IdentityProviderClientLogLevel.Warning, $"Refreshing the session failed: {e.Message}");
+            }
+            finally
+            {
+                refreshLock.Dispose();
+            }
         }
 
         public async Task<AuthSessionInfoDto> GetAuthSessionIdFromApiKey(string apiKey)
@@ -238,7 +286,7 @@ namespace Dvelop.Sdk.IdentityProvider.Client
             try
             {
                 var maxRetryTimeInSeconds = Math.Min(_httpClient.Timeout.TotalMilliseconds, 120_000);
-                var expireTime = DateTime.Now.AddMilliseconds(maxRetryTimeInSeconds);
+                var expireTime = _clock.GetUtcNow().AddMilliseconds(maxRetryTimeInSeconds);
                 var retry = 1;
                 do
                 {
@@ -251,7 +299,7 @@ namespace Dvelop.Sdk.IdentityProvider.Client
                         }
                     }).ConfigureAwait(false);
                     // Retry if server-side Errors occurs
-                    if (response.StatusCode >= HttpStatusCode.InternalServerError && DateTime.Compare(DateTime.Now, expireTime) > 0)
+                    if (response.StatusCode >= HttpStatusCode.InternalServerError && _clock.GetUtcNow() > expireTime)
                     {
                         throw new TaskCanceledException("Retry Timeout reached");   
                     }
@@ -331,7 +379,7 @@ namespace Dvelop.Sdk.IdentityProvider.Client
                 _logCallback?.Invoke(IdentityProviderClientLogLevel.Info, "Max-Age response header not present");
                 return null;
             }
-            _sessionStore.SetPrincipal(authSessionId + "-" + tenantId, DateTime.Now.AddSeconds(maxAge.Value.TotalSeconds), principal);
+            _sessionStore.SetPrincipal(authSessionId + "-" + tenantId, _clock.GetUtcNow().AddSeconds(maxAge.Value.TotalSeconds), principal);
 
             return principal;
         }

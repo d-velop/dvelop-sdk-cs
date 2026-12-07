@@ -15,5 +15,6 @@ namespace Dvelop.Sdk.IdentityProvider.Client
         public Action<IdentityProviderClientLogLevel, string> LogCallBack { get; set; }
         public HttpClient HttpClient { get; set; } = new HttpClient();
         public Uri SystemBaseUri { get; set; }
+        public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
     }
 }
