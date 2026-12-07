@@ -21,6 +21,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Dvelop.Sdk.IdentityProviderMiddleware.UnitTest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\IdentityProviderDtos\IdentityProviderDtos.csproj" />
   </ItemGroup>
 

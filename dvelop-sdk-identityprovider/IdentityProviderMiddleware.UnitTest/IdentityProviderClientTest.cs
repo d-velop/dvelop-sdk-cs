@@ -1,4 +1,5 @@
-using System;
+﻿using System;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -23,22 +24,7 @@ namespace Dvelop.Sdk.IdentityProviderMiddleware.UnitTest
             _fakeHttpMessageHandler = A.Fake<FakeHttpMessageHandler>(o => o.CallsBaseMethods());
 
             A.CallTo(() => _fakeHttpMessageHandler.Send(A<HttpRequestMessage>.Ignored))
-                .Returns(new HttpResponseMessage
-                {
-                    Content = new StringContent(JsonConvert.SerializeObject(new UserDto
-                    {
-                        Id = "0815-4711",
-                        UserName = "user1"
-                    }), Encoding.UTF8, "application/json"),
-                    Headers =
-                    {
-                        CacheControl = new CacheControlHeaderValue
-                        {
-                            MaxAge = TimeSpan.FromHours(1),
-                            Private = true
-                        }
-                    }
-                });
+                .ReturnsLazily(CreateValidateResponse);
             _unit = new IdentityProviderClient(new IdentityProviderClientOptions
             {
                 HttpClient = new HttpClient(_fakeHttpMessageHandler),
@@ -46,6 +32,26 @@ namespace Dvelop.Sdk.IdentityProviderMiddleware.UnitTest
                 TenantInformationCallback = () => new TenantInformation
                     { SystemBaseUri = "http://localhost/", TenantId = "0" }
             });
+        }
+
+        internal static HttpResponseMessage CreateValidateResponse()
+        {
+            return new HttpResponseMessage
+            {
+                Content = new StringContent(JsonConvert.SerializeObject(new UserDto
+                {
+                    Id = "0815-4711",
+                    UserName = "user1"
+                }), Encoding.UTF8, "application/json"),
+                Headers =
+                {
+                    CacheControl = new CacheControlHeaderValue
+                    {
+                        MaxAge = TimeSpan.FromHours(1),
+                        Private = true
+                    }
+                }
+            };
         }
 
         [TearDown]
@@ -81,6 +87,40 @@ namespace Dvelop.Sdk.IdentityProviderMiddleware.UnitTest
             claimsUser = await _unit.GetClaimsPrincipalAsync("a&2").ConfigureAwait(false);
             Assert.That(claimsUser, Is.Not.Null);
 
+            A.CallTo(() => _fakeHttpMessageHandler.Send(A<HttpRequestMessage>.Ignored)).MustHaveHappened(2, Times.Exactly);
+        }
+
+        [Test]
+        public async Task ConcurrentRequestsForSameSessionShouldValidateOnlyOnce()
+        {
+            A.CallTo(() => _fakeHttpMessageHandler.Send(A<HttpRequestMessage>.Ignored))
+                .ReturnsLazily(() =>
+                {
+                    System.Threading.Thread.Sleep(300);
+                    return CreateValidateResponse();
+                });
+
+            var results = await Task.WhenAll(Enumerable.Range(0, 10)
+                .Select(_ => Task.Run(() => _unit.GetClaimsPrincipalAsync("a&1")))).ConfigureAwait(false);
+
+            Assert.That(results, Has.All.Not.Null);
+            A.CallTo(() => _fakeHttpMessageHandler.Send(A<HttpRequestMessage>.Ignored)).MustHaveHappenedOnceExactly();
+        }
+
+        [Test]
+        public async Task ConcurrentRequestsForDifferentSessionsShouldValidateOncePerSession()
+        {
+            A.CallTo(() => _fakeHttpMessageHandler.Send(A<HttpRequestMessage>.Ignored))
+                .ReturnsLazily(() =>
+                {
+                    System.Threading.Thread.Sleep(300);
+                    return CreateValidateResponse();
+                });
+
+            var results = await Task.WhenAll(Enumerable.Range(0, 10)
+                .Select(i => Task.Run(() => _unit.GetClaimsPrincipalAsync("a&" + i % 2)))).ConfigureAwait(false);
+
+            Assert.That(results, Has.All.Not.Null);
             A.CallTo(() => _fakeHttpMessageHandler.Send(A<HttpRequestMessage>.Ignored)).MustHaveHappened(2, Times.Exactly);
         }
 
